@@ -1,0 +1,157 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<title>Head unit</title>
+<link rel="icon" href="data:,">
+<style>
+  html, body { height: 100%; margin: 0; background: #101214; color: #e6e8ea; font: 14px "Segoe UI", sans-serif; }
+  body { display: flex; flex-direction: column; }
+  main { flex: 1; min-height: 0; position: relative; }
+  canvas { position: absolute; inset: 0; margin: auto; max-width: 100%; max-height: 100%;
+           touch-action: none; background: #000; }
+  #message { position: absolute; inset: 0; display: grid; place-items: center; background: #101214cc; font-size: 18px; }
+  #message:empty { display: none; }
+  footer { display: flex; gap: 8px; align-items: center; padding: 8px 12px; }
+  button { font: inherit; color: inherit; background: #262a2e; border: 1px solid #3a4046; border-radius: 6px;
+           padding: 6px 16px; }
+  button:hover { background: #32383e; }
+  button:focus-visible { outline: 2px solid #6cb2ff; }
+  #numbers { margin-left: auto; color: #a4abb2; font-variant-numeric: tabular-nums; }
+</style>
+<main><canvas width="1920" height="720"></canvas><div id="message" role="status">Starting</div></main>
+<footer>
+  <button data-key="back" title="During CarPlay or Android Auto this opens the CoolPlay menu">Back</button>
+  <button data-key="home" title="The car's own home screen">Home</button>
+  <button id="save">Save picture</button>
+  <span id="numbers"></span>
+</footer>
+<script>
+const token = new URLSearchParams(location.search).get("t");
+const canvas = document.querySelector("canvas"), ctx = canvas.getContext("2d", { alpha: false });
+const message = document.getElementById("message"), numbers = document.getElementById("numbers");
+
+// ---- Picture ----
+
+let size = [1920, 720], delays = [], decoder = null, needKey = true, replaced = false;
+
+function drawn(picture, capturedAt) {
+  const w = picture.displayWidth || picture.width, h = picture.displayHeight || picture.height;
+  if (canvas.width !== w || canvas.height !== h) { canvas.width = w; canvas.height = h; }
+  ctx.drawImage(picture, 0, 0);
+  picture.close();
+  delays.push(Date.now() - capturedAt);
+}
+
+function decode(type, data, capturedAt) {
+  const key = type === 1;
+  if (needKey && !key) return;
+  // Too far behind: drop what is waiting and go on from the next complete picture.
+  if (decoder && decoder.decodeQueueSize > 15) { decoder.close(); decoder = null; needKey = true; if (!key) return; }
+  if (!decoder || decoder.state === "closed") {
+    let i = 0;
+    while (!(data[i] === 0 && data[i + 1] === 0 && data[i + 2] === 1)) i++;
+    const profile = [...data.slice(i + 4, i + 7)].map(b => b.toString(16).padStart(2, "0")).join("");
+    decoder = new VideoDecoder({
+      output: frame => drawn(frame, frame.timestamp / 1000),
+      error: e => { console.error("decoder", e); needKey = true; },
+    });
+    decoder.configure({ codec: "avc1." + profile, optimizeForLatency: true });
+  }
+  needKey = false;
+  decoder.decode(new EncodedVideoChunk({ type: key ? "key" : "delta", timestamp: Math.round(capturedAt * 1000), data }));
+}
+
+function received(type, capturedAt, data) {
+  if (type === 4) {
+    const status = JSON.parse(new TextDecoder().decode(data));
+    size = status.size;
+    message.textContent = status.text;
+  } else if (type === 3) {
+    createImageBitmap(new Blob([data])).then(p => drawn(p, capturedAt));
+  } else if (type === 5) {
+    replaced = true;
+  } else if (type) {
+    decode(type, data, capturedAt);
+  }
+}
+
+async function watch() {
+  for (;;) {
+    try {
+      const reader = (await fetch("/video?t=" + token)).body.getReader();
+      let kept = new Uint8Array(0);
+      for (;;) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        const all = new Uint8Array(kept.length + value.length);
+        all.set(kept); all.set(value, kept.length);
+        const view = new DataView(all.buffer);
+        let at = 0;
+        while (all.length - at >= 13) {
+          const length = view.getInt32(at + 9);
+          if (all.length - at - 13 < length) break;
+          received(all[at], view.getFloat64(at + 1), all.slice(at + 13, at + 13 + length));
+          at += 13 + length;
+        }
+        kept = all.slice(at);
+      }
+    } catch (e) { console.error(e); }
+    needKey = true;
+    if (replaced) { message.textContent = "Now shown in another window"; return; }
+    message.textContent = "The head unit program has stopped";
+    await new Promise(r => setTimeout(r, 1000));
+  }
+}
+watch();
+
+setInterval(() => {
+  const sorted = delays.sort((a, b) => a - b);
+  numbers.textContent = sorted.length
+    ? `${sorted.length} pictures/s, ${Math.round(sorted[sorted.length >> 1])} ms behind` : "";
+  delays = [];
+}, 1000);
+
+// ---- Touch and keys: one request at a time keeps them in order ----
+
+let waiting = [], sending = false;
+
+async function send(event) {
+  const last = waiting[waiting.length - 1];
+  if (event.touch === "move" && last && last.touch === "move") waiting[waiting.length - 1] = event;
+  else waiting.push(event);
+  if (sending) return;
+  sending = true;
+  while (waiting.length) {
+    const body = JSON.stringify(waiting);
+    waiting = [];
+    try { await fetch("/input?t=" + token, { method: "POST", body }); } catch (e) { console.error(e); }
+  }
+  sending = false;
+}
+
+let finger = null;
+function touch(kind, e) {
+  const r = canvas.getBoundingClientRect();
+  send({ touch: kind, x: (e.clientX - r.left) / r.width * size[0], y: (e.clientY - r.top) / r.height * size[1] });
+}
+canvas.addEventListener("pointerdown", e => {
+  if (e.button !== 0 || finger !== null) return;
+  finger = e.pointerId;
+  canvas.setPointerCapture(finger);
+  touch("down", e);
+});
+canvas.addEventListener("pointermove", e => { if (e.pointerId === finger) touch("move", e); });
+canvas.addEventListener("pointerup", e => { if (e.pointerId === finger) { finger = null; touch("up", e); } });
+canvas.addEventListener("pointercancel", e => { if (e.pointerId === finger) { finger = null; touch("cancel", e); } });
+canvas.addEventListener("contextmenu", e => e.preventDefault());
+for (const b of document.querySelectorAll("[data-key]")) b.onclick = () => send({ key: b.dataset.key });
+
+document.getElementById("save").onclick = () => canvas.toBlob(blob => {
+  const a = document.createElement("a");
+  a.href = URL.createObjectURL(blob);
+  a.download = "head-unit-" + new Date().toISOString().slice(0, 19).replace(/[:T]/g, "-") + ".png";
+  a.click();
+  setTimeout(() => URL.revokeObjectURL(a.href), 1000);
+});
+</script>
+</html>
