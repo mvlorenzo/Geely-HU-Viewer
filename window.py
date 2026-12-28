@@ -2,6 +2,7 @@
 
     python window.py                 the connected head unit
     python window.py -s SERIAL       one of several devices
+    python window.py --width 1920    sharper picture, but Android Auto and CarPlay stutter
     python window.py --no-window     print the address instead of opening a window
 
 Needs adb and Edge or Chrome. Rebuilding the helper also needs a JDK and the Android SDK.
@@ -59,6 +60,13 @@ def build():
     return jar
 
 
+def video_size(screen, width):
+    """The screen's shape at the wanted width, in the encoder's blocks of 16. Never enlarged."""
+    if width >= screen[0]:
+        return screen
+    return [max(16, round(n * width / screen[0] / 16) * 16) for n in screen]
+
+
 def no_reordering(data):
     """Say in the H.264 header that pictures come in order.
 
@@ -88,8 +96,8 @@ def no_reordering(data):
 class Car:
     """Keeps the connection to the head unit, and starts it again when it breaks."""
 
-    def __init__(self, serial, bitrate):
-        self.serial, self.bitrate = serial, bitrate
+    def __init__(self, serial, bitrate, width):
+        self.serial, self.bitrate, self.width = serial, bitrate, width
         self.viewer = None  # queue of the page being shown
         self.status = "Looking for the head unit"
         self.size = [1920, 720]
@@ -181,10 +189,12 @@ class Car:
         pushed = run(*adb, "push", BUILD / "head-unit-window.jar", JAR)
         if pushed.returncode:
             raise ValueError(pushed.stderr)
+        video = video_size(self.size, self.width)
         # The shell user cannot write the system's dalvik-cache, so use our own.
         helper = subprocess.Popen(
             [*adb, "shell", f"mkdir -p /data/local/tmp/dalvik-cache; ANDROID_DATA=/data/local/tmp CLASSPATH={JAR} "
-             f"exec app_process /system/bin HeadUnitMirror {self.size[0]} {self.size[1]} {self.bitrate}"],
+             f"exec app_process /system/bin HeadUnitMirror {self.size[0]} {self.size[1]} {self.bitrate} "
+             f"{video[0]} {video[1]}"],
             stdout=subprocess.PIPE, stdin=subprocess.DEVNULL, text=True, creationflags=NO_CONSOLE)
         port = None
         try:
@@ -345,11 +355,14 @@ def open_window(url):
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("-s", "--serial")
-    ap.add_argument("--bitrate", type=int, default=8_000_000)
+    ap.add_argument("--bitrate", type=int, default=4_000_000)
+    # The car's video chip also decodes Android Auto and CarPlay. Sending all 1920 pixels
+    # took so much of it that Android Auto fell from about 40 pictures a second to about 9.
+    ap.add_argument("--width", type=int, default=1280, help="width of the picture sent to the PC")
     ap.add_argument("--no-window", action="store_true")
     a = ap.parse_args()
     build()
-    car = Car(a.serial, a.bitrate)
+    car = Car(a.serial, a.bitrate, a.width)
     url = serve(car, secrets.token_urlsafe(16))
     link = threading.Thread(target=car.keep_connected)
     link.start()

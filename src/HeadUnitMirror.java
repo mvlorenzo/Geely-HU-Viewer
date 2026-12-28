@@ -29,6 +29,7 @@ import java.util.concurrent.TimeUnit;
 /**
  * Shows an Android 4.3 head unit on the PC: sends its screen, receives touches and keys.
  * Run by window.py with app_process as the adb shell user: HeadUnitMirror width height bitrate
+ * videoWidth videoHeight
  *
  * To the PC:   long captureNs, int flags, int length, bytes. Flag 2 is H.264 setup, 0x200 a JPEG.
  * From the PC: 'p' (answered with our clock, only before 's'), 's' start, then
@@ -49,13 +50,15 @@ public class HeadUnitMirror {
     static volatile boolean stop;
     static volatile long lastHeard;
     static boolean waitForKeyFrame;
-    static int screenW, screenH;
+    static int screenW, screenH, videoW, videoH;
 
     public static void main(String[] args) throws Exception {
         Looper.prepareMainLooper();
         screenW = Integer.parseInt(args[0]);
         screenH = Integer.parseInt(args[1]);
         int bitrate = Integer.parseInt(args[2]);
+        videoW = Integer.parseInt(args[3]);
+        videoH = Integer.parseInt(args[4]);
 
         lastHeard = SystemClock.uptimeMillis();
         // Never stay behind on the head unit once the PC is gone, whatever else is stuck.
@@ -205,7 +208,7 @@ public class HeadUnitMirror {
     }
 
     static void video(int bitrate) throws Exception {
-        MediaFormat f = MediaFormat.createVideoFormat("video/avc", screenW, screenH);
+        MediaFormat f = MediaFormat.createVideoFormat("video/avc", videoW, videoH);
         f.setInteger(MediaFormat.KEY_COLOR_FORMAT, MediaCodecInfo.CodecCapabilities.COLOR_FormatSurface);
         f.setInteger(MediaFormat.KEY_BIT_RATE, bitrate);
         f.setInteger(MediaFormat.KEY_FRAME_RATE, REDRAWS_PER_SECOND);
@@ -225,7 +228,7 @@ public class HeadUnitMirror {
             try {
                 control("setDisplaySurface", new Class<?>[]{IBinder.class, Surface.class}, display, surface);
                 control("setDisplayProjection", new Class<?>[]{IBinder.class, int.class, Rect.class, Rect.class},
-                        display, 0, screen, screen);
+                        display, 0, screen, new Rect(0, 0, videoW, videoH));
                 control("setDisplayLayerStack", new Class<?>[]{IBinder.class, int.class}, display, 0);
             } finally {
                 control("closeTransaction", new Class<?>[0]);
